@@ -1,4 +1,4 @@
-mport os, re, json, time, asyncio, sqlite3, logging
+import os, re, json, time, asyncio, sqlite3, logging
 from datetime import datetime
 
 import aiohttp
