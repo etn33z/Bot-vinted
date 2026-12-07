@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Vinted Sniper — Les bonnes affaires avant tout le monde</title>
+<meta name="description" content="Bot Discord qui t'envoie les nouvelles annonces Vinted en direct dans ton salon privé.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#06060c;--glass:rgba(255,255,255,.04);--line:rgba(255,255,255,.09);--txt:#f4f4fa;--mut:#9494ad;
+  --v:#8b5cf6;--t:#09b1ba;--ok:#22c55e;--ko:#ef4444;--grad:linear-gradient(120deg,#8b5cf6,#09b1ba)}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--txt);font-family:Inter,system-ui,sans-serif;line-height:1.6;overflow-x:hidden;-webkit-font-smoothing:antialiased}
+.orb{position:fixed;border-radius:50%;filter:blur(110px);opacity:.35;z-index:-1;animation:float 18s ease-in-out infinite}
+.o1{width:520px;height:520px;background:var(--v);top:-160px;left:-120px}
+.o2{width:460px;height:460px;background:var(--t);top:35%;right:-160px;animation-delay:-6s}
+.o3{width:380px;height:380px;background:#ec4899;bottom:-140px;left:20%;animation-delay:-11s;opacity:.2}
+@keyframes float{50%{transform:translate(40px,60px) scale(1.1)}}
+body::before{content:"";position:fixed;inset:0;z-index:-1;opacity:.5;
+  background-image:radial-gradient(rgba(255,255,255,.07) 1px,transparent 1px);background-size:28px 28px;
+  mask-image:radial-gradient(ellipse at 50% 0,#000 20%,transparent 75%);-webkit-mask-image:radial-gradient(ellipse at 50% 0,#000 20%,transparent 75%)}
+.wrap{max-width:1080px;margin:0 auto;padding:0 22px}
+nav{position:sticky;top:0;z-index:20;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  background:rgba(6,6,12,.6);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
+nav .wrap{display:flex;align-items:center;justify-content:space-between;height:64px}
+.logo{font-weight:800;font-size:18px;display:flex;align-items:center;gap:10px}
+.logo i{width:32px;height:32px;border-radius:10px;background:var(--grad);display:grid;place-items:center;font-style:normal;font-size:17px}
+.status{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:500;color:var(--mut);
+  background:var(--glass);border:1px solid var(--line);padding:7px 14px;border-radius:99px}
+.dot{width:9px;height:9px;border-radius:50%;background:#777}
+.dot.on{background:var(--ok);box-shadow:0 0 0 0 var(--ok);animation:pulse 2s infinite}
+.dot.off{background:var(--ko)}
+@keyframes pulse{70%{box-shadow:0 0 0 9px transparent}100%{box-shadow:0 0 0 0 transparent}}
+.hero{text-align:center;padding:90px 0 70px}
+.badge{display:inline-block;font-size:13px;font-weight:600;padding:7px 16px;border-radius:99px;margin-bottom:26px;
+  background:rgba(139,92,246,.12);border:1px solid rgba(139,92,246,.35);color:#c4b5fd}
+h1{font-size:clamp(40px,8vw,76px);line-height:1.04;font-weight:900;letter-spacing:-.035em}
+.g{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{max-width:560px;margin:24px auto 0;color:var(--mut);font-size:clamp(16px,2.4vw,19px)}
+.btns{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;margin-top:38px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:16px 30px;border-radius:14px;font-weight:700;
+  font-size:16px;text-decoration:none;color:#fff;transition:.25s;border:1px solid var(--line);background:var(--glass)}
+.btn.p{background:var(--grad);border:0;box-shadow:0 10px 40px -10px rgba(139,92,246,.7)}
+.btn:hover{transform:translateY(-3px)}.btn.p:hover{box-shadow:0 16px 50px -8px rgba(9,177,186,.75)}
+.btn[aria-disabled=true]{opacity:.45;pointer-events:none}
+section{padding:70px 0}
+.eyebrow{color:var(--t);font-weight:700;font-size:13px;letter-spacing:.14em;text-transform:uppercase;text-align:center}
+h2{font-size:clamp(28px,5vw,42px);font-weight:800;letter-spacing:-.025em;text-align:center;margin:10px 0 46px}
+.grid{display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))}
+.card{position:relative;background:var(--glass);border:1px solid var(--line);border-radius:20px;padding:28px;transition:.3s;overflow:hidden}
+.card::before{content:"";position:absolute;inset:0;background:radial-gradient(400px circle at var(--x,50%) var(--y,0),rgba(139,92,246,.16),transparent 60%);opacity:0;transition:.3s}
+.card:hover{transform:translateY(-6px);border-color:rgba(139,92,246,.45)}.card:hover::before{opacity:1}
+.ic{width:50px;height:50px;border-radius:14px;display:grid;place-items:center;font-size:24px;margin-bottom:18px;background:rgba(139,92,246,.14);border:1px solid rgba(139,92,246,.3)}
+.card h3{font-size:19px;font-weight:700;margin-bottom:8px}.card p{color:var(--mut);font-size:15px}
+.num{position:absolute;top:18px;right:22px;font-size:54px;font-weight:900;color:rgba(255,255,255,.05)}
+code{background:rgba(139,92,246,.18);color:#d8ccff;padding:2px 8px;border-radius:7px;font-size:.92em}
+.vip{text-align:center;padding:54px 26px;border-radius:28px;border:1px solid rgba(250,204,21,.3);
+  background:radial-gradient(600px circle at 50% 0,rgba(250,204,21,.13),transparent 70%),var(--glass)}
+.vip h2{margin:6px 0 14px}.vip p{color:var(--mut);max-width:520px;margin:0 auto 26px}
+.vip .tag{font-size:40px}
+.cta{text-align:center}
+footer{border-top:1px solid var(--line);padding:30px 0 calc(30px + env(safe-area-inset-bottom));text-align:center;color:var(--mut);font-size:13px}
+footer small{display:block;margin-top:6px;opacity:.7}
+.rv{opacity:0;transform:translateY(28px);transition:.7s cubic-bezier(.2,.7,.2,1)}.rv.in{opacity:1;transform:none}
+@media(prefers-reduced-motion:reduce){.orb,.dot.on{animation:none}.rv{opacity:1;transform:none;transition:none}}
+@media(max-width:560px){.hero{padding:60px 0 40px}.btn{width:100%}nav .status span:last-child{display:none}}
+</style>
+</head>
+<body>
+<div class="orb o1"></div><div class="orb o2"></div><div class="orb o3"></div>
+
+<nav><div class="wrap">
+  <div class="logo"><i>🛍️</i>Vinted Sniper</div>
+  <span class="status"><span id="dot" class="dot"></span><span id="st">Vérification…</span></span>
+</div></nav>
+
+<header class="hero"><div class="wrap">
+  <span class="badge">⚡ Alertes en temps réel</span>
+  <h1>Les bonnes affaires<br><span class="g">avant tout le monde.</span></h1>
+  <p>Dis au bot ce que tu cherches. Dès qu'une annonce Vinted correspond, elle tombe dans ton salon Discord privé : photo, prix, taille, lien.</p>
+  <div class="btns">
+    <a id="invite" class="btn p" aria-disabled="true" href="#">➕ Inviter le bot</a>
+    <a id="server" class="btn" aria-disabled="true" href="#">💬 Rejoindre le serveur</a>
+  </div>
+</div></header>
+
+<section id="how"><div class="wrap">
+  <div class="eyebrow">Comment ça marche</div><h2>Prêt en 30 secondes</h2>
+  <div class="grid">
+    <div class="card rv"><span class="num">1</span><div class="ic">⌨️</div><h3>Tape <code>/panel</code></h3><p>Le panel s'affiche. Clique sur <b>Recherche</b>.</p></div>
+    <div class="card rv"><span class="num">2</span><div class="ic">🎯</div><h3>Choisis tes filtres</h3><p>Marque, taille, état, prix, Homme / Femme / Enfant. Tout se sélectionne en un clic.</p></div>
+    <div class="card rv"><span class="num">3</span><div class="ic">🔔</div><h3>Reçois les annonces</h3><p>Un salon privé est créé pour toi. Chaque nouvelle annonce y arrive en direct.</p></div>
+  </div>
+</div></section>
+
+<section id="features"><div class="wrap">
+  <div class="eyebrow">Fonctionnalités</div><h2>Pensé pour aller vite</h2>
+  <div class="grid">
+    <div class="card rv"><div class="ic">⏱️</div><h3>Vérifié en continu</h3><p>Les annonces des 30 dernières minutes, puis chaque nouveauté dès sa mise en ligne.</p></div>
+    <div class="card rv"><div class="ic">🔒</div><h3>Salon 100 % privé</h3><p>Toi et les admins uniquement. Personne d'autre ne voit tes recherches.</p></div>
+    <div class="card rv"><div class="ic">🖼️</div><h3>Toutes les infos</h3><p>Photo, prix, taille, marque, état, vendeur et lien direct vers l'annonce.</p></div>
+    <div class="card rv"><div class="ic">🌍</div><h3>Plusieurs pays</h3><p>Vinted France, UK, Allemagne, Italie et Espagne.</p></div>
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <div class="vip rv">
+    <div class="tag">👑</div><h2 class="g">Passe VIP</h2>
+    <p>3 salons gratuits. Besoin de plus de recherches en parallèle ? Le rôle VIP lève la limite.</p>
+    <p style="margin-bottom:0">Tape <code>/paiement</code> sur le serveur pour voir les moyens de paiement.</p>
+  </div>
+</div></section>
+
+<section class="cta"><div class="wrap">
+  <h2 style="margin-bottom:26px">Ne rate plus <span class="g">aucune pépite</span></h2>
+  <a id="invite2" class="btn p" aria-disabled="true" href="#">➕ Ajouter à mon serveur</a>
+</div></section>
+
+<footer><div class="wrap">Vinted Sniper · non affilié à Vinted<small id="last"></small></div></footer>
+
+<script>
+const $=id=>document.getElementById(id);let pings=0;
+async function ping(){const t=performance.now();
+  try{const r=await fetch('/health',{cache:'no-store'});if(!r.ok)throw 0;pings++;
+    $('dot').className='dot on';$('st').textContent='Bot en ligne';
+    $('last').textContent='Dernier ping '+new Date().toLocaleTimeString()+' · '+Math.round(performance.now()-t)+' ms · '+pings+' ping(s)';
+  }catch(e){$('dot').className='dot off';$('st').textContent='Bot injoignable'}}
+async function info(){try{const j=await(await fetch('/info',{cache:'no-store'})).json();
+  for(const [ids,url] of [[['invite','invite2'],j.invite],[['server'],j.server]])
+    if(url)ids.forEach(i=>{const a=$(i);a.href=url;a.target='_blank';a.rel='noopener';a.removeAttribute('aria-disabled')})
+}catch(e){}}
+ping();info();setInterval(ping,300000);
+const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.15});
+document.querySelectorAll('.rv').forEach((el,i)=>{el.style.transitionDelay=(i%4)*90+'ms';io.observe(el)});
+document.querySelectorAll('.card').forEach(c=>c.addEventListener('pointermove',e=>{const r=c.getBoundingClientRect();
+  c.style.setProperty('--x',e.clientX-r.left+'px');c.style.setProperty('--y',e.clientY-r.top+'px')}));
+</script>
+</body>
+</html>
