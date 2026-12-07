@@ -1,504 +1,572 @@
-import os, json, re, time, asyncio
+mport os, re, json, time, asyncio, sqlite3, logging
+from datetime import datetime
+
 import aiohttp
 import discord
 from aiohttp import web
 from discord import app_commands
 from discord.ext import tasks
 
-# ============ CONFIG ============
-TOKEN = os.getenv("DISCORD_TOKEN", "COLLE_TON_TOKEN_ICI")
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))        # ton ID Discord (super admin)
-GUILD_ID = int(os.getenv("GUILD_ID", "0"))        # ID de ton serveur (sync instantanée)
-VINTED = "https://www.vinted.fr"
-POLL_SECONDS = 25
-DB_FILE = "data.json"
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
-# IDs de catégories Vinted (modifiables si Vinted les change)
-CATALOGS = {"Homme": 5, "Femme": 1904, "Enfant": 1193}
-ETATS = {"Neuf avec étiquette": 6, "Neuf sans étiquette": 1,
-         "Très bon état": 2, "Bon état": 3, "Satisfaisant": 4}
-_clothes = ["XS", "S", "M", "L", "XL", "XXL", "XXXL"]
-_shoes = [str(n) for n in range(36, 47)]
-SIZES = {
-    "Homme": _clothes + _shoes,
-    "Femme": _clothes + _shoes,
-    "Enfant": ["3 mois", "6 mois", "12 mois", "2 ans", "3 ans", "4 ans", "5 ans",
-               "6 ans", "8 ans", "10 ans", "12 ans", "14 ans"],
-}
+TOKEN = os.getenv("DISCORD_TOKEN")
+OWNER_ID = int(os.getenv("OWNER_ID") or 0)
+GUILD_ID = int(os.getenv("GUILD_ID") or 0)
+PROXY = os.getenv("PROXY_URL") or None
+POLL_SECONDS = float(os.getenv("POLL_SECONDS") or 0.5)   # vérification toutes les 0,5 s
+MAX_FREE = 3          # salons max pour un non-VIP
+MAX_AGE = 30 * 60     # on n'envoie que les articles de moins de 30 min
 
-# ============ BASE DE DONNÉES (JSON) ============
-DEFAULT = {
-    "panel": {"title": "🛍️ Vinted Sniper",
-              "description": "Clique sur **Rechercher** pour créer ton salon privé.\nTu reçois les articles Vinted en direct.",
-              "image": "", "color": "#8b5cf6"},
-    "payment": "Aucun moyen de paiement configuré pour l'instant.",
-    "vip_role": 0, "category_id": 0, "max_free": 3,
-    "admins": [], "vips": [], "searches": {},
-}
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("vinted-bot")
 
-def load():
-    if os.path.exists(DB_FILE):
-        with open(DB_FILE, encoding="utf-8") as f:
-            d = json.load(f)
-        for k, v in DEFAULT.items():
-            d.setdefault(k, v)
-        return d
-    return json.loads(json.dumps(DEFAULT))
+# ───────────────────────── Base de données ─────────────────────────
+DB = sqlite3.connect("data.db", check_same_thread=False)
+DB.executescript("""
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS admins(user_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS searches(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER,
+    channel_id INTEGER UNIQUE, params TEXT);
+CREATE TABLE IF NOT EXISTS seen(search_id INTEGER, item_id INTEGER, PRIMARY KEY(search_id, item_id));
+""")
 
-db = load()
+def get_setting(key, default=""):
+    r = DB.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return r[0] if r else default
 
-def save():
-    with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(db, f, ensure_ascii=False, indent=1)
+def set_setting(key, value):
+    DB.execute("INSERT INTO settings(key,value) VALUES(?,?) "
+               "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    DB.commit()
 
-# ============ PERMISSIONS ============
-def is_admin(user):
-    if user.id == OWNER_ID or user.id in db["admins"]:
+def is_admin(m: discord.Member) -> bool:
+    if m.id == OWNER_ID or m.guild_permissions.administrator:
         return True
-    return isinstance(user, discord.Member) and user.guild_permissions.administrator
+    return DB.execute("SELECT 1 FROM admins WHERE user_id=?", (m.id,)).fetchone() is not None
 
-def is_vip(m):
-    if m.id in db["vips"] or is_admin(m):
-        return True
-    return db["vip_role"] and any(r.id == db["vip_role"] for r in m.roles)
+async def deny(i: discord.Interaction):
+    await i.response.send_message("🚫 Réservé aux admins.", ephemeral=True)
 
-def admin_only():
-    async def pred(i: discord.Interaction):
-        if is_admin(i.user):
-            return True
-        await i.response.send_message("⛔ Réservé aux admins.", ephemeral=True)
-        return False
-    return app_commands.check(pred)
+# ───────────────────────── Client Vinted ─────────────────────────
+CATS = {"homme": ("👨 Homme", 5), "femme": ("👩 Femme", 1904), "enfant": ("🧒 Enfant", 1193)}
+STATUS = {"6": "Neuf avec étiquette", "1": "Neuf sans étiquette", "2": "Très bon état",
+          "3": "Bon état", "4": "Satisfaisant"}
+DOMAINS = {"fr": "🇫🇷 Vinted FR", "co.uk": "🇬🇧 Vinted UK", "de": "🇩🇪 Vinted DE",
+           "it": "🇮🇹 Vinted IT", "es": "🇪🇸 Vinted ES"}
 
-# ============ VINTED ============
 class Vinted:
     def __init__(self):
-        self.session = None
+        self.sessions = {}
+        self.pause_until = 0
 
-    async def ensure(self, force=False):
-        if self.session is None or force:
-            if self.session:
-                await self.session.close()
-            self.session = aiohttp.ClientSession(headers={
+    async def _session(self, domain):
+        s = self.sessions.get(domain)
+        if s and not s.closed:
+            return s
+        s = aiohttp.ClientSession(
+            headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                               "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
                 "Accept": "application/json, text/plain, */*",
-                "Accept-Language": "fr-FR,fr;q=0.9"})
-            try:  # récupère le cookie de session
-                await self.session.get(VINTED + "/", timeout=aiohttp.ClientTimeout(total=15))
-            except Exception:
+                "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
+                "Referer": f"https://www.vinted.{domain}/",
+            },
+            cookie_jar=aiohttp.CookieJar(unsafe=True),
+            timeout=aiohttp.ClientTimeout(total=20),
+        )
+        # 1ère visite = récupération du cookie de session
+        try:
+            async with s.get(f"https://www.vinted.{domain}/", proxy=PROXY):
                 pass
+        except Exception as e:
+            log.warning("Cookie Vinted %s : %s", domain, e)
+        self.sessions[domain] = s
+        return s
 
-    async def search(self, query, pmin, pmax, statuses, catalog):
-        params = [("search_text", query), ("order", "newest_first"),
-                  ("per_page", "30"), ("page", "1")]
-        if pmin: params.append(("price_from", str(pmin)))
-        if pmax: params.append(("price_to", str(pmax)))
-        if catalog: params.append(("catalog_ids", str(catalog)))
-        params += [("status_ids[]", str(s)) for s in statuses]
-        for attempt in range(2):
+    async def search(self, p):
+        domain = p["domain"]
+        if time.time() < self.pause_until:      # pause après un 429 (trop de requêtes)
+            return []
+        params = [("order", "newest_first"), ("per_page", "30"), ("page", "1")]
+        if p.get("query"):
+            params.append(("search_text", p["query"]))
+        if p.get("cat"):
+            params.append(("catalog_ids", str(CATS[p["cat"]][1])))
+        if p.get("status"):
+            params.append(("status_ids", ",".join(p["status"])))
+        if p.get("pmin") is not None:
+            params.append(("price_from", str(p["pmin"])))
+        if p.get("pmax") is not None:
+            params.append(("price_to", str(p["pmax"])))
+        for _ in range(2):
+            s = await self._session(domain)
             try:
-                await self.ensure(force=attempt == 1)
-                async with self.session.get(VINTED + "/api/v2/catalog/items", params=params,
-                                            timeout=aiohttp.ClientTimeout(total=20)) as r:
-                    if r.status == 200:
-                        return (await r.json()).get("items", [])
+                async with s.get(f"https://www.vinted.{domain}/api/v2/catalog/items",
+                                 params=params, proxy=PROXY) as r:
+                    if r.status in (401, 403):      # cookie expiré / bloqué → on recrée la session
+                        await s.close()
+                        self.sessions.pop(domain, None)
+                        continue
+                    if r.status == 429:
+                        self.pause_until = time.time() + 60
+                        log.warning("Vinted limite les requêtes (429) → pause 60 s")
+                        return []
+                    if r.status != 200:
+                        log.warning("Vinted %s → HTTP %s", domain, r.status)
+                        return []
+                    data = await r.json(content_type=None)
+                    return data.get("items", [])
             except Exception as e:
-                print("Vinted erreur:", e)
+                log.warning("Requête Vinted échouée : %s", e)
+                return []
         return []
 
 vinted = Vinted()
 
-def price_of(it):
-    p = it.get("price")
-    if isinstance(p, dict):
-        return float(p.get("amount", 0)), p.get("currency_code", "EUR")
-    try:
-        return float(p or 0), it.get("currency", "EUR")
-    except Exception:
-        return 0.0, "EUR"
+def item_ts(it):
+    ph = (it.get("photo") or {}).get("high_resolution") or {}
+    ts = ph.get("timestamp") or it.get("created_at_ts")
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    if isinstance(ts, str):
+        try:
+            return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
 
-def ts_of(it):
-    try:
-        return int(it["photo"]["high_resolution"]["timestamp"])
-    except Exception:
-        return None
+def item_price(it):
+    pr = it.get("price")
+    if isinstance(pr, dict):
+        amount, cur = pr.get("amount"), pr.get("currency_code")
+    else:
+        amount, cur = pr, it.get("currency")
+    sym = {"EUR": "€", "GBP": "£"}.get(cur, cur or "")
+    return f"{amount} {sym}".strip()
 
-def size_ok(it, sizes):
+def match_sizes(it, sizes):
     if not sizes:
         return True
-    title = (it.get("size_title") or "").strip()
-    parts = [p.strip().lower() for p in re.split(r"[/|\-]", title)] + [title.lower()]
-    for s in sizes:
-        s = s.lower()
-        if any(p == s or p.startswith(s + " ") for p in parts):
-            return True
-    return False
+    tokens = {t.strip().upper() for t in (it.get("size_title") or "").split("/")}
+    return any(s.upper() in tokens for s in sizes)
 
-def item_embed(it):
-    amount, cur = price_of(it)
-    e = discord.Embed(title=(it.get("title") or "Article")[:256],
-                      url=it.get("url") or VINTED + it.get("path", ""), color=0x09B1BA)
-    e.add_field(name="💶 Prix", value=f"{amount:g} {cur}")
-    if it.get("brand_title"): e.add_field(name="🏷️ Marque", value=it["brand_title"])
-    if it.get("size_title"): e.add_field(name="📏 Taille", value=it["size_title"])
-    if it.get("status"): e.add_field(name="✨ État", value=str(it["status"]))
-    u = it.get("user") or {}
-    if u.get("login"): e.set_footer(text=f"Vendeur : {u['login']}")
+def item_embed(it, domain):
+    e = discord.Embed(title=(it.get("title") or "Article")[:250], url=it.get("url"), color=0x09B1BA)
     photo = (it.get("photo") or {}).get("url")
-    if photo: e.set_image(url=photo)
+    if photo:
+        e.set_image(url=photo)
+    e.add_field(name="💶 Prix", value=item_price(it))
+    e.add_field(name="📏 Taille", value=it.get("size_title") or "—")
+    e.add_field(name="🏷️ Marque", value=it.get("brand_title") or "—")
+    e.add_field(name="✨ État", value=it.get("status") or "—")
+    user = it.get("user") or {}
+    if user.get("login"):
+        e.add_field(name="👤 Vendeur", value=user["login"])
+    ts = item_ts(it)
+    if ts:
+        e.add_field(name="🕒 Publié", value=f"<t:{int(ts)}:R>")
+    e.set_footer(text=f"Vinted {domain.upper()}")
     return e
 
-# ============ BOT ============
-intents = discord.Intents.default()
-intents.members = True  # active "Server Members Intent" sur le portail développeur
-bot = discord.Client(intents=intents)
-tree = app_commands.CommandTree(bot)
-
-@tree.error
-async def on_err(i: discord.Interaction, err):
-    if isinstance(err, app_commands.CheckFailure):
-        return
-    print("Erreur commande:", err)
-
+# ───────────────────────── Panel ─────────────────────────
 def panel_embed():
-    p = db["panel"]
     try:
-        c = int(p["color"].lstrip("#"), 16)
-    except Exception:
-        c = 0x8B5CF6
-    e = discord.Embed(title=p["title"], description=p["description"], color=c)
-    if p["image"]:
-        e.set_image(url=p["image"])
+        color = int(get_setting("panel_color", "7c3aed").lstrip("#"), 16)
+    except ValueError:
+        color = 0x7C3AED
+    e = discord.Embed(
+        title=get_setting("panel_title", "🛍️ Vinted Sniper"),
+        description=get_setting("panel_desc", "Clique sur **Recherche** pour créer ton salon privé.\n"
+                                              "Tu reçois les articles Vinted correspondants en temps réel."),
+        color=color)
+    if get_setting("panel_image"):
+        e.set_image(url=get_setting("panel_image"))
     return e
 
-def money(v):
-    v = (v or "").strip().replace(",", ".")
-    try:
-        return float(v) if v else None
-    except ValueError:
-        return None
+class PanelModal(discord.ui.Modal, title="Modifier le panel"):
+    t = discord.ui.TextInput(label="Titre", max_length=100, required=False)
+    d = discord.ui.TextInput(label="Description", style=discord.TextStyle.paragraph, max_length=2000, required=False)
+    img = discord.ui.TextInput(label="Image (URL)", required=False)
+    col = discord.ui.TextInput(label="Couleur (hex, ex: 7c3aed)", max_length=7, required=False)
 
-# ---------- Panel ----------
-class PanelEditModal(discord.ui.Modal, title="Modifier le panel"):
     def __init__(self):
         super().__init__()
-        p = db["panel"]
-        self.t = discord.ui.TextInput(label="Titre", default=p["title"], max_length=200)
-        self.d = discord.ui.TextInput(label="Description", style=discord.TextStyle.paragraph,
-                                      default=p["description"], max_length=2000)
-        self.img = discord.ui.TextInput(label="Image (lien)", default=p["image"], required=False)
-        self.c = discord.ui.TextInput(label="Couleur (ex: #8b5cf6)", default=p["color"], max_length=7)
-        for x in (self.t, self.d, self.img, self.c):
-            self.add_item(x)
+        self.t.default = get_setting("panel_title", "🛍️ Vinted Sniper")
+        self.d.default = get_setting("panel_desc")
+        self.img.default = get_setting("panel_image")
+        self.col.default = get_setting("panel_color", "7c3aed")
 
     async def on_submit(self, i: discord.Interaction):
-        db["panel"] = {"title": self.t.value, "description": self.d.value,
-                       "image": self.img.value.strip(), "color": self.c.value.strip()}
-        save()
+        for k, v in (("panel_title", self.t), ("panel_desc", self.d),
+                     ("panel_image", self.img), ("panel_color", self.col)):
+            set_setting(k, v.value.strip())
         await i.response.edit_message(embed=panel_embed())
 
 class PanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Rechercher", emoji="🔍", style=discord.ButtonStyle.primary, custom_id="vs:search")
-    async def search(self, i: discord.Interaction, b):
-        n = sum(1 for s in db["searches"].values() if s["user"] == i.user.id)
-        if not is_vip(i.user) and n >= db["max_free"]:
-            return await i.response.send_message(
-                f"❌ Tu as déjà {db['max_free']} salons. Passe **VIP** pour en avoir plus (/paiement).", ephemeral=True)
-        await i.response.send_message("Choisis ta catégorie, tes tailles et états :",
-                                      view=SearchView(), ephemeral=True)
+    @discord.ui.button(label="Recherche", emoji="🔍", style=discord.ButtonStyle.primary, custom_id="panel:search")
+    async def search(self, i: discord.Interaction, b: discord.ui.Button):
+        v = SearchBuilder()
+        await i.response.send_message(v.summary(), view=v, ephemeral=True)
 
-    @discord.ui.button(label="VIP / Paiement", emoji="💎", style=discord.ButtonStyle.secondary, custom_id="vs:pay")
-    async def pay(self, i: discord.Interaction, b):
-        await i.response.send_message(embed=pay_embed(), ephemeral=True)
-
-    @discord.ui.button(label="Modifier", emoji="⚙️", style=discord.ButtonStyle.secondary, custom_id="vs:edit")
-    async def edit(self, i: discord.Interaction, b):
+    @discord.ui.button(label="Modifier le panel", emoji="⚙️", style=discord.ButtonStyle.secondary, custom_id="panel:edit")
+    async def edit(self, i: discord.Interaction, b: discord.ui.Button):
         if not is_admin(i.user):
-            return await i.response.send_message("⛔ Réservé aux admins.", ephemeral=True)
-        await i.response.send_modal(PanelEditModal())
+            return await deny(i)
+        await i.response.send_modal(PanelModal())
 
-# ---------- Recherche ----------
+# ───────────────────────── Construction de la recherche ─────────────────────────
 class SearchModal(discord.ui.Modal, title="Ta recherche Vinted"):
-    def __init__(self, cat, sizes, etats):
+    q = discord.ui.TextInput(label="Marque / mots-clés", placeholder="nike running", max_length=100, required=False)
+    sizes = discord.ui.TextInput(label="Tailles (séparées par une virgule)", placeholder="S, M", required=False)
+    pmin = discord.ui.TextInput(label="Prix min (€)", placeholder="0", max_length=6, required=False)
+    pmax = discord.ui.TextInput(label="Prix max (€)", placeholder="60", max_length=6, required=False)
+
+    def __init__(self, builder):
         super().__init__()
-        self.cat, self.sizes, self.etats = cat, sizes, etats
-        self.q = discord.ui.TextInput(label="Marque / mots-clés", placeholder="nike running", max_length=100)
-        self.pmin = discord.ui.TextInput(label="Prix min (€)", required=False, max_length=7)
-        self.pmax = discord.ui.TextInput(label="Prix max (€)", required=False, max_length=7)
-        for x in (self.q, self.pmin, self.pmax):
-            self.add_item(x)
+        self.builder = builder
+        p = builder.p
+        self.q.default = p["query"]
+        self.sizes.default = ", ".join(p["sizes"])
+        self.pmin.default = "" if p["pmin"] is None else str(p["pmin"])
+        self.pmax.default = "" if p["pmax"] is None else str(p["pmax"])
+
+    @staticmethod
+    def _num(s):
+        s = s.strip().replace(",", ".")
+        try:
+            return float(s) if s else None
+        except ValueError:
+            return None
 
     async def on_submit(self, i: discord.Interaction):
+        p = self.builder.p
+        p["query"] = self.q.value.strip()
+        p["sizes"] = [s.strip() for s in self.sizes.value.split(",") if s.strip()]
+        p["pmin"], p["pmax"] = self._num(self.pmin.value), self._num(self.pmax.value)
+        await i.response.edit_message(content=self.builder.summary(), view=self.builder)
+
+class SearchBuilder(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=900)
+        self.p = {"domain": "fr", "cat": None, "status": [], "query": "", "sizes": [], "pmin": None, "pmax": None}
+
+    def summary(self):
+        p = self.p
+        return "\n".join([
+            "**🔍 Ta recherche**",
+            f"Site : {DOMAINS[p['domain']]}",
+            f"Catégorie : {CATS[p['cat']][0] if p['cat'] else '—'}",
+            f"État : {', '.join(STATUS[s] for s in p['status']) or 'Tous'}",
+            f"Mots-clés : {p['query'] or '—'}",
+            f"Tailles : {', '.join(p['sizes']) or 'Toutes'}",
+            f"Prix : {p['pmin'] if p['pmin'] is not None else 0} → {p['pmax'] if p['pmax'] is not None else '∞'} €",
+        ])
+
+    @discord.ui.select(placeholder="🌍 Pays", row=0,
+                       options=[discord.SelectOption(label=v, value=k) for k, v in DOMAINS.items()])
+    async def sel_domain(self, i, s):
+        self.p["domain"] = s.values[0]
+        await i.response.edit_message(content=self.summary(), view=self)
+
+    @discord.ui.select(placeholder="👕 Homme / Femme / Enfant", row=1,
+                       options=[discord.SelectOption(label=v[0], value=k) for k, v in CATS.items()])
+    async def sel_cat(self, i, s):
+        self.p["cat"] = s.values[0]
+        await i.response.edit_message(content=self.summary(), view=self)
+
+    @discord.ui.select(placeholder="✨ État (plusieurs possibles)", row=2, min_values=1, max_values=len(STATUS),
+                       options=[discord.SelectOption(label=v, value=k) for k, v in STATUS.items()])
+    async def sel_status(self, i, s):
+        self.p["status"] = list(s.values)
+        await i.response.edit_message(content=self.summary(), view=self)
+
+    @discord.ui.button(label="Mots-clés / tailles / prix", emoji="✏️", style=discord.ButtonStyle.secondary, row=3)
+    async def txt(self, i, b):
+        await i.response.send_modal(SearchModal(self))
+
+    @discord.ui.button(label="Lancer", emoji="🚀", style=discord.ButtonStyle.success, row=3)
+    async def launch(self, i, b):
+        if not self.p["query"] and not self.p["cat"]:
+            return await i.response.send_message("Ajoute au moins des mots-clés ou une catégorie.", ephemeral=True)
         await i.response.defer(ephemeral=True)
-        guild, m = i.guild, i.user
-        n = sum(1 for s in db["searches"].values() if s["user"] == m.id)
-        if not is_vip(m) and n >= db["max_free"]:
-            return await i.followup.send("❌ Limite de salons atteinte. Passe VIP.", ephemeral=True)
-        ow = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
-              guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                    embed_links=True, manage_channels=True),
-              m: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=False)}
-        for aid in set(db["admins"] + [OWNER_ID]):
-            am = guild.get_member(aid)
-            if am:
-                ow[am] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
-        cat = guild.get_channel(db["category_id"]) if db["category_id"] else None
-        name = re.sub(r"[^a-z0-9-]", "", f"{m.name}-{self.q.value}".lower().replace(" ", "-"))[:90] or "recherche"
-        ch = await guild.create_text_channel(name, category=cat, overwrites=ow)
-        db["searches"][str(ch.id)] = {
-            "user": m.id, "query": self.q.value.strip(), "cat": self.cat, "sizes": self.sizes,
-            "etats": self.etats, "pmin": money(self.pmin.value), "pmax": money(self.pmax.value),
-            "seen": [], "init": False}
-        save()
-        e = discord.Embed(title="🔎 Recherche active", color=0x57F287)
-        e.add_field(name="Mots-clés", value=self.q.value)
-        e.add_field(name="Catégorie", value=self.cat)
-        e.add_field(name="Tailles", value=", ".join(self.sizes) or "Toutes")
-        e.add_field(name="États", value=", ".join(k for k, v in ETATS.items() if v in self.etats) or "Tous")
-        e.add_field(name="Prix", value=f"{self.pmin.value or 0} → {self.pmax.value or '∞'} €")
-        await ch.send(content=m.mention, embed=e, view=DeleteView())
-        await i.followup.send(f"✅ Salon créé : {ch.mention}", ephemeral=True)
+        await create_search(i, self.p)
 
-class SearchView(discord.ui.View):
-    def __init__(self, cat=None, sizes=None, etats=None):
-        super().__init__(timeout=600)
-        self.cat, self.sizes, self.etats = cat, sizes or [], etats or []
-
-        s1 = discord.ui.Select(placeholder="Catégorie", options=[
-            discord.SelectOption(label=c, default=c == cat) for c in SIZES])
-        async def c1(i):
-            await i.response.edit_message(view=SearchView(s1.values[0], [], self.etats))
-        s1.callback = c1
-        self.add_item(s1)
-
-        if cat:
-            s2 = discord.ui.Select(placeholder="Tailles", min_values=0, max_values=len(SIZES[cat]),
-                                   options=[discord.SelectOption(label=x, default=x in self.sizes) for x in SIZES[cat]])
-            async def c2(i):
-                self.sizes = list(s2.values); await i.response.defer()
-            s2.callback = c2
-            self.add_item(s2)
-
-        s3 = discord.ui.Select(placeholder="États", min_values=0, max_values=len(ETATS),
-                               options=[discord.SelectOption(label=k, value=str(v), default=v in self.etats)
-                                        for k, v in ETATS.items()])
-        async def c3(i):
-            self.etats = [int(x) for x in s3.values]; await i.response.defer()
-        s3.callback = c3
-        self.add_item(s3)
-
-    @discord.ui.button(label="Continuer", emoji="➡️", style=discord.ButtonStyle.success, row=4)
-    async def go(self, i: discord.Interaction, b):
-        if not self.cat:
-            return await i.response.send_message("Choisis d'abord une catégorie.", ephemeral=True)
-        await i.response.send_modal(SearchModal(self.cat, self.sizes, self.etats))
-
-class DeleteView(discord.ui.View):
+class SearchChannelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Supprimer cette recherche", emoji="🗑️", style=discord.ButtonStyle.danger, custom_id="vs:del")
+    @discord.ui.button(label="Supprimer cette recherche", emoji="🗑️", style=discord.ButtonStyle.danger, custom_id="search:delete")
     async def delete(self, i: discord.Interaction, b):
-        s = db["searches"].get(str(i.channel.id))
-        if s and (s["user"] == i.user.id or is_admin(i.user)):
-            db["searches"].pop(str(i.channel.id), None); save()
-            await i.response.send_message("Suppression…")
-            await i.channel.delete()
-        else:
-            await i.response.send_message("⛔ Pas autorisé.", ephemeral=True)
+        row = DB.execute("SELECT id, user_id FROM searches WHERE channel_id=?", (i.channel_id,)).fetchone()
+        if not row:
+            return await i.response.send_message("Recherche introuvable.", ephemeral=True)
+        if i.user.id != row[1] and not is_admin(i.user):
+            return await deny(i)
+        DB.execute("DELETE FROM searches WHERE id=?", (row[0],))
+        DB.execute("DELETE FROM seen WHERE search_id=?", (row[0],))
+        DB.commit()
+        await i.response.send_message("🗑️ Suppression…")
+        await i.channel.delete()
 
-# ---------- Commandes ----------
-def pay_embed():
-    return discord.Embed(title="💳 Moyens de paiement VIP", description=db["payment"], color=0xF1C40F)
+async def create_search(i: discord.Interaction, p):
+    guild, member = i.guild, i.user
+    count = DB.execute("SELECT COUNT(*) FROM searches WHERE guild_id=? AND user_id=?",
+                       (guild.id, member.id)).fetchone()[0]
+    vip_id = int(get_setting("vip_role_id", "0") or 0)
+    is_vip = any(r.id == vip_id for r in member.roles)
+    if count >= MAX_FREE and not (is_vip or is_admin(member)):
+        return await i.followup.send(f"🚫 Limite de **{MAX_FREE} salons** atteinte. "
+                                     "Passe **VIP** pour en avoir plus → `/paiement`", ephemeral=True)
+    ow = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True, manage_channels=True),
+        member: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=False),
+    }
+    for (uid,) in DB.execute("SELECT user_id FROM admins").fetchall():
+        m = guild.get_member(uid)
+        if m:
+            ow[m] = discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=True)
+    cat_id = int(get_setting("category_id", "0") or 0)
+    category = guild.get_channel(cat_id) if cat_id else None
+    base = re.sub(r"[^a-z0-9]", "", member.name.lower())[:12] or "membre"
+    channel = await guild.create_text_channel(f"snipe-{base}-{count + 1}", overwrites=ow, category=category,
+                                              topic=f"Recherche de {member} : {p['query'] or CATS[p['cat']][0]}")
+    cur = DB.execute("INSERT INTO searches(guild_id,user_id,channel_id,params) VALUES(?,?,?,?)",
+                     (guild.id, member.id, channel.id, json.dumps(p)))
+    DB.commit()
+    e = discord.Embed(title="✅ Recherche active", description=bot_summary(p), color=0x22C55E)
+    await channel.send(content=member.mention, embed=e, view=SearchChannelView())
+    await i.followup.send(f"✅ Ton salon est prêt : {channel.mention}", ephemeral=True)
+    asyncio.create_task(poll_one((cur.lastrowid, channel.id, json.dumps(p)), {}))
 
-@tree.command(name="panel", description="Affiche le panel Vinted (admin)")
-@admin_only()
-async def panel(i: discord.Interaction):
-    await i.response.send_message("Panel envoyé ✅", ephemeral=True)
-    await i.channel.send(embed=panel_embed(), view=PanelView())
+def bot_summary(p):
+    v = SearchBuilder(); v.p = p
+    return v.summary().replace("**🔍 Ta recherche**\n", "") + "\n\nJe t'envoie les articles des **30 dernières minutes**, puis chaque nouveau dès sa mise en ligne."
 
-class PayModal(discord.ui.Modal, title="Moyens de paiement"):
-    def __init__(self):
-        super().__init__()
-        self.t = discord.ui.TextInput(label="Texte affiché", style=discord.TextStyle.paragraph,
-                                      default=db["payment"], max_length=1800)
-        self.add_item(self.t)
-    async def on_submit(self, i):
-        db["payment"] = self.t.value; save()
-        await i.response.send_message("✅ Moyens de paiement mis à jour.", ephemeral=True)
-
-@tree.command(name="paiement", description="Voir les moyens de paiement pour passer VIP")
-async def paiement(i: discord.Interaction):
-    await i.response.send_message(embed=pay_embed(), ephemeral=True)
-
-@tree.command(name="config_paiement", description="Configurer les moyens de paiement (admin)")
-@admin_only()
-async def config_paiement(i: discord.Interaction):
-    await i.response.send_modal(PayModal())
-
-@tree.command(name="config_vip", description="Choisir le rôle VIP (admin)")
-@admin_only()
-async def config_vip(i: discord.Interaction, role: discord.Role):
-    db["vip_role"] = role.id; save()
-    await i.response.send_message(f"✅ Rôle VIP : {role.mention}", ephemeral=True)
-
-@tree.command(name="config_categorie", description="Catégorie où créer les salons (admin)")
-@admin_only()
-async def config_categorie(i: discord.Interaction, categorie: discord.CategoryChannel):
-    db["category_id"] = categorie.id; save()
-    await i.response.send_message(f"✅ Catégorie : {categorie.name}", ephemeral=True)
-
-@tree.command(name="vip", description="Donner ou retirer le VIP (admin)")
-@app_commands.choices(action=[app_commands.Choice(name="donner", value="donner"),
-                              app_commands.Choice(name="retirer", value="retirer")])
-@admin_only()
-async def vip(i: discord.Interaction, membre: discord.Member, action: str = "donner"):
-    role = i.guild.get_role(db["vip_role"]) if db["vip_role"] else None
-    if action == "donner":
-        if membre.id not in db["vips"]: db["vips"].append(membre.id)
-        if role: await membre.add_roles(role)
-        msg = f"💎 {membre.mention} est maintenant VIP."
-    else:
-        if membre.id in db["vips"]: db["vips"].remove(membre.id)
-        if role: await membre.remove_roles(role)
-        msg = f"{membre.mention} n'est plus VIP."
-    save()
-    await i.response.send_message(msg + ("" if role else "\n⚠️ Configure le rôle avec /config_vip."), ephemeral=True)
-
-def roles_of(m):
-    r = [x.mention for x in m.roles if x != m.guild.default_role]
-    return " ".join(r) or "aucun rôle"
-
-@tree.command(name="admin", description="Voir / ajouter / retirer les admins du bot")
-@app_commands.choices(action=[app_commands.Choice(name="voir", value="voir"),
-                              app_commands.Choice(name="ajouter", value="ajouter"),
-                              app_commands.Choice(name="retirer", value="retirer")])
-async def admin(i: discord.Interaction, action: str = "voir", membre: discord.Member = None):
-    if action != "voir":
-        if not is_admin(i.user):
-            return await i.response.send_message("⛔ Réservé aux admins.", ephemeral=True)
-        if not membre:
-            return await i.response.send_message("Indique un membre.", ephemeral=True)
-        if action == "ajouter" and membre.id not in db["admins"]:
-            db["admins"].append(membre.id)
-        if action == "retirer" and membre.id in db["admins"]:
-            db["admins"].remove(membre.id)
-        save()
-        return await i.response.send_message(f"✅ {action} : {membre.mention}", ephemeral=True)
-    ids = set(db["admins"] + [OWNER_ID]) | {m.id for m in i.guild.members if m.guild_permissions.administrator and not m.bot}
-    lines = [f"{m.mention} — {roles_of(m)}" for x in ids if (m := i.guild.get_member(x))]
-    await i.response.send_message(embed=discord.Embed(title="👑 Admins", description="\n".join(lines)[:4000] or "Aucun", color=0xE74C3C),
-                                  ephemeral=True)
-
-@tree.command(name="membre", description="Voir les membres et leurs rôles")
-async def membre(i: discord.Interaction):
-    ms = [m for m in i.guild.members if not m.bot]
-    lines, total = [], 0
-    for m in ms:
-        l = f"{m.mention} — {roles_of(m)}"
-        if total + len(l) > 3800:
-            lines.append(f"… et {len(ms) - len(lines)} autres"); break
-        lines.append(l); total += len(l)
-    await i.response.send_message(embed=discord.Embed(title=f"👥 Membres ({len(ms)})", description="\n".join(lines), color=0x3498DB),
-                                  ephemeral=True)
-
-# ---------- Boucle de sniping ----------
-async def process(cid, s, items):
-    ch = bot.get_channel(int(cid))
-    if ch is None:
-        db["searches"].pop(cid, None); return
-    seen = set(s["seen"])
-    new = [it for it in items if it["id"] not in seen]
-    s["seen"] = (s["seen"] + [it["id"] for it in new])[-500:]
-    if not s["init"]:  # premier passage : articles des 30 dernières minutes
-        s["init"] = True
-        new = [it for it in new if (ts_of(it) or 0) >= time.time() - 1800]
-    new = [it for it in new if size_ok(it, s["sizes"])]
-    for it in sorted(new, key=lambda x: ts_of(x) or 0)[:15]:
+# ───────────────────────── Boucle de sniping ─────────────────────────
+async def poll_one(row, cache):
+    sid, chan_id, params_json = row
+    p = json.loads(params_json)
+    channel = bot.get_channel(chan_id)
+    if channel is None:            # salon supprimé à la main
+        DB.execute("DELETE FROM searches WHERE id=?", (sid,))
+        DB.execute("DELETE FROM seen WHERE search_id=?", (sid,))
+        DB.commit()
+        return
+    key = json.dumps({k: p[k] for k in ("domain", "cat", "status", "query", "pmin", "pmax")}, sort_keys=True)
+    if key not in cache:
+        cache[key] = await vinted.search(p)
+    now, new = time.time(), []
+    for it in cache[key]:
+        iid = it.get("id")
+        if iid is None or DB.execute("SELECT 1 FROM seen WHERE search_id=? AND item_id=?", (sid, iid)).fetchone():
+            continue
+        DB.execute("INSERT OR IGNORE INTO seen VALUES(?,?)", (sid, iid))
+        ts = item_ts(it)
+        if ts and now - ts > MAX_AGE:
+            continue
+        if not match_sizes(it, p["sizes"]):
+            continue
+        new.append((ts or now, it))
+    DB.commit()
+    new.sort(key=lambda x: x[0])
+    for _, it in new[-15:]:
+        v = discord.ui.View()
+        if it.get("url"):
+            v.add_item(discord.ui.Button(label="Voir sur Vinted", url=it["url"]))
         try:
-            await ch.send(embed=item_embed(it))
-        except Exception as e:
-            print("Envoi erreur:", e)
+            await channel.send(embed=item_embed(it, p["domain"]), view=v)
+        except discord.HTTPException as e:
+            log.warning("Envoi impossible : %s", e)
         await asyncio.sleep(0.6)
 
 @tasks.loop(seconds=POLL_SECONDS)
 async def poll():
-    groups = {}
-    for cid, s in list(db["searches"].items()):
-        key = (s["query"], s["pmin"], s["pmax"], tuple(s["etats"]), s["cat"])
-        groups.setdefault(key, []).append((cid, s))
-    for (q, pmin, pmax, etats, cat), lst in groups.items():
-        items = await vinted.search(q, pmin, pmax, etats, CATALOGS.get(cat))
-        for cid, s in lst:
-            await process(cid, s, items)
-        await asyncio.sleep(2)
-    save()
+    cache = {}
+    for row in DB.execute("SELECT id, channel_id, params FROM searches").fetchall():
+        try:
+            await poll_one(row, cache)
+        except Exception:
+            log.exception("Erreur poll")
+        await asyncio.sleep(0.05)
 
-# ---------- Site web + keepalive ----------
-SITE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "site")
-PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")   # ex: https://mon-bot.onrender.com
-PEER_URLS = [u.strip().rstrip("/") for u in os.getenv("PEER_URLS", "").split(",") if u.strip()]
+# ───────────────────────── Bot & commandes ─────────────────────────
+intents = discord.Intents.default()
+intents.members = True    # active "Server Members Intent" dans le portail développeur
 
-async def start_web():
-    cors = {"Access-Control-Allow-Origin": "*"}
+class Bot(discord.Client):
+    def __init__(self):
+        super().__init__(intents=intents)
+        self.tree = app_commands.CommandTree(self)
 
-    async def health(_):
-        return web.Response(text="ok", headers=cors)
+    async def setup_hook(self):
+        self.add_view(PanelView())
+        self.add_view(SearchChannelView())
+        # site web (index.html) + route de ping, servis par le bot lui-même
+        app = web.Application()
+        here = os.path.dirname(os.path.abspath(__file__))
+        app.router.add_get("/", lambda r: web.FileResponse(os.path.join(here, "index.html")))
+        app.router.add_get("/health", lambda r: web.Response(text="ok"))
+        app.router.add_get("/info", self.info)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT") or 8080)).start()
+        self.loop.create_task(self_ping())
+        if GUILD_ID:
+            g = discord.Object(id=GUILD_ID)
+            self.tree.copy_global_to(guild=g)
+            await self.tree.sync(guild=g)
+        else:
+            await self.tree.sync()
+        poll.start()
 
-    async def stats(_):
-        ready = bot.is_ready()
-        return web.json_response({
-            "online": ready,
-            "latency": round(bot.latency * 1000) if ready else None,
-            "searches": len(db["searches"]),
-            "vips": len(db["vips"]),
-            "servers": len(bot.guilds),
-            "invite": os.getenv("INVITE_URL", ""),
-            "discord": os.getenv("DISCORD_URL", ""),
-        }, headers=cors)
+    async def info(self, request):
+        invite = ""
+        if self.user:
+            perms = discord.Permissions(manage_channels=True, manage_roles=True, view_channel=True,
+                                        send_messages=True, embed_links=True, read_message_history=True)
+            invite = discord.utils.oauth_url(self.user.id, permissions=perms,
+                                             scopes=("bot", "applications.commands"))
+        return web.json_response({"name": str(self.user) if self.user else "", "invite": invite,
+                                  "server": os.getenv("SERVER_INVITE", ""),
+                                  "guilds": len(self.guilds)})
 
-    async def home(_):
-        return web.FileResponse(os.path.join(SITE_DIR, "index.html"))
+bot = Bot()
+tree = bot.tree
 
-    app = web.Application()
-    app.router.add_get("/", home)
-    app.router.add_get("/health", health)
-    app.router.add_get("/api/stats", stats)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080"))).start()
-
-@tasks.loop(minutes=5)
-async def keepalive():
-    """Ping le bot lui-même (et d'éventuels autres services) toutes les 5 min."""
-    targets = ([PUBLIC_URL] if PUBLIC_URL else []) + PEER_URLS
-    async with aiohttp.ClientSession() as s:
-        for t in targets:
+async def self_ping():
+    """Le bot se ping lui-même toutes les 5 min (Render ne l'endort pas)."""
+    url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_URL")
+    if not url:
+        return
+    await asyncio.sleep(60)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+        while True:
             try:
-                await s.get(t + "/health", timeout=aiohttp.ClientTimeout(total=20))
+                async with s.get(url.rstrip("/") + "/health"):
+                    pass
             except Exception as e:
-                print("Keepalive erreur:", t, e)
+                log.warning("Self-ping : %s", e)
+            await asyncio.sleep(300)
 
-@bot.event
-async def setup_hook():
-    await start_web()
-    keepalive.start()
-    bot.add_view(PanelView())
-    bot.add_view(DeleteView())
-    if GUILD_ID:
-        g = discord.Object(id=GUILD_ID)
-        tree.copy_global_to(guild=g)
-        await tree.sync(guild=g)
-    else:
-        await tree.sync()
-    poll.start()
+@poll.before_loop
+async def _wait():
+    await bot.wait_until_ready()
 
-@bot.event
-async def on_ready():
-    print("Connecté :", bot.user)
+@tree.command(name="panel", description="Affiche le panel de recherche Vinted")
+@app_commands.guild_only()
+async def panel_cmd(i: discord.Interaction):
+    await i.response.send_message(embed=panel_embed(), view=PanelView())
 
-bot.run(TOKEN)
+@tree.command(name="paiement", description="Voir les moyens de paiement pour passer VIP")
+async def paiement(i: discord.Interaction):
+    e = discord.Embed(title="💳 Moyens de paiement",
+                      description=get_setting("payment_text", "Aucun moyen de paiement configuré."), color=0xF59E0B)
+    await i.response.send_message(embed=e, ephemeral=True)
+
+@tree.command(name="vip", description="(Admin) Donne le rôle VIP à un membre")
+@app_commands.guild_only()
+async def vip(i: discord.Interaction, membre: discord.Member):
+    if not is_admin(i.user):
+        return await deny(i)
+    rid = int(get_setting("vip_role_id", "0") or 0)
+    role = i.guild.get_role(rid) if rid else None
+    if not role:
+        return await i.response.send_message("⚠️ Configure d'abord le rôle : `/config vip_role`", ephemeral=True)
+    await membre.add_roles(role, reason=f"VIP par {i.user}")
+    await i.response.send_message(f"👑 {membre.mention} est maintenant **{role.name}**.")
+
+# --- /config (admins) ---
+config = app_commands.Group(name="config", description="Configuration du bot", guild_only=True)
+
+class PayModal(discord.ui.Modal, title="Moyens de paiement"):
+    txt = discord.ui.TextInput(label="Texte affiché par /paiement", style=discord.TextStyle.paragraph, max_length=2000)
+    def __init__(self):
+        super().__init__()
+        self.txt.default = get_setting("payment_text")
+    async def on_submit(self, i):
+        set_setting("payment_text", self.txt.value)
+        await i.response.send_message("✅ Moyens de paiement mis à jour.", ephemeral=True)
+
+@config.command(name="paiement", description="Définir les moyens de paiement")
+async def cfg_pay(i: discord.Interaction):
+    if not is_admin(i.user):
+        return await deny(i)
+    await i.response.send_modal(PayModal())
+
+@config.command(name="vip_role", description="Choisir le rôle VIP")
+async def cfg_vip(i: discord.Interaction, role: discord.Role):
+    if not is_admin(i.user):
+        return await deny(i)
+    set_setting("vip_role_id", str(role.id))
+    await i.response.send_message(f"✅ Rôle VIP : {role.mention}", ephemeral=True)
+
+@config.command(name="categorie", description="Catégorie où seront créés les salons")
+async def cfg_cat(i: discord.Interaction, categorie: discord.CategoryChannel):
+    if not is_admin(i.user):
+        return await deny(i)
+    set_setting("category_id", str(categorie.id))
+    await i.response.send_message(f"✅ Les salons seront créés dans **{categorie.name}**.", ephemeral=True)
+
+tree.add_command(config)
+
+# --- /admin ---
+admin = app_commands.Group(name="admin", description="Gestion des admins", guild_only=True)
+
+@admin.command(name="add", description="(Admin) Ajouter un admin")
+async def admin_add(i: discord.Interaction, membre: discord.Member):
+    if not is_admin(i.user):
+        return await deny(i)
+    DB.execute("INSERT OR IGNORE INTO admins VALUES(?)", (membre.id,))
+    DB.commit()
+    await i.response.send_message(f"✅ {membre.mention} est maintenant admin du bot.")
+
+@admin.command(name="remove", description="(Admin) Retirer un admin")
+async def admin_remove(i: discord.Interaction, membre: discord.Member):
+    if not is_admin(i.user):
+        return await deny(i)
+    DB.execute("DELETE FROM admins WHERE user_id=?", (membre.id,))
+    DB.commit()
+    await i.response.send_message(f"✅ {membre.mention} n'est plus admin du bot.")
+
+@admin.command(name="list", description="Voir les admins et leurs rôles")
+async def admin_list(i: discord.Interaction):
+    ids = {r[0] for r in DB.execute("SELECT user_id FROM admins").fetchall()}
+    if OWNER_ID:
+        ids.add(OWNER_ID)
+    lines = []
+    for m in i.guild.members:
+        if m.id in ids or (m.guild_permissions.administrator and not m.bot):
+            roles = ", ".join(r.name for r in m.roles if r != i.guild.default_role) or "aucun rôle"
+            lines.append(f"• {m.mention} — {roles}")
+    await i.response.send_message(
+        embed=discord.Embed(title="🛡️ Admins", description="\n".join(lines)[:4000] or "Aucun admin.", color=0xEF4444),
+        ephemeral=True)
+
+tree.add_command(admin)
+
+@tree.command(name="membre", description="Voir les membres et leurs rôles")
+@app_commands.guild_only()
+async def membre(i: discord.Interaction):
+    lines = []
+    for m in i.guild.members:
+        if m.bot:
+            continue
+        roles = ", ".join(r.name for r in m.roles if r != i.guild.default_role) or "aucun rôle"
+        lines.append(f"• {m.mention} — {roles}")
+    text = "\n".join(lines[:40])[:4000] or "Aucun membre."
+    extra = f"\n… et {len(lines) - 40} autres" if len(lines) > 40 else ""
+    await i.response.send_message(
+        embed=discord.Embed(title=f"👥 Membres ({len(lines)})", description=text + extra, color=0x3B82F6),
+        ephemeral=True)
+
+if __name__ == "__main__":
+    bot.run(TOKEN)
